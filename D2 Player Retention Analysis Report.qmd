@@ -1,0 +1,20 @@
+project:
+    type: default
+
+execute:
+    freeze: auto
+    warning: false
+
+---
+title: "D2 Player Rentention Analysis"
+author: "Jon Trnka"
+date: today
+jupyter: python3
+
+format: html
+    theme: cosmo
+    toc: true
+    code-fold:true
+    embed-resources: true
+---
+
