@@ -1,0 +1,18 @@
+project:
+  type: default
+  render:
+    - "D2 Player Retention Analysis Report.qmd"
+
+execute:
+  freeze: auto      # re-run code only when the .qmd changes; never re-hits the API
+  warning: false
+
+format:
+  html:
+    theme: cosmo
+    toc: true
+    toc-depth: 2
+    code-fold: true
+    code-summary: "Show code"
+    embed-resources: true
+    fig-dpi: 150

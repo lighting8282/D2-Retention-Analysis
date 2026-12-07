@@ -1,20 +1,1136 @@
-project:
-    type: default
-
-execute:
-    freeze: auto
-    warning: false
-
 ---
-title: "D2 Player Rentention Analysis"
+title: "Does a regular fireteam keep Destiny 2 players playing?"
+subtitle: "A product-analytics study of retention, churn and the social funnel, from the Bungie API"
 author: "Jon Trnka"
 date: today
 jupyter: python3
-
-format: html
-    theme: cosmo
-    toc: true
-    code-fold:true
-    embed-resources: true
 ---
 
+```{python}
+#| label: setup
+#| include: false
+import gzip, json
+import numpy as np
+import pandas as pd
+import matplotlib.pyplot as plt
+import matplotlib.ticker as mtick
+from IPython.display import Markdown, display
+
+import models as M
+from retention import (build, LANDMARK_DAYS, CHURN_GAP_DAYS, REGULAR_MIN_DAYS,
+                       MAX_ENTRIES, MAX_FIRETEAM)
+
+RUN = "data/v2"
+t = build(RUN)
+P = t.players
+checks = t.checks_df()
+manifest = json.loads(open(f"{RUN}/manifest.json").read())
+
+# reference palette: slot 1 / slot 2, recessive greys for structure
+BLUE, ORANGE, GREY, INK, INK2 = "#257de0", "#f47230", "#cfcfcf", "#191919", "#666666"
+REG = {1: ("Regular fireteam", BLUE), 0: ("No regular fireteam", ORANGE)}
+plt.rcParams.update({
+    "figure.figsize": (8, 4.2), "axes.spines.top": False, "axes.spines.right": False,
+    "axes.edgecolor": GREY, "axes.labelcolor": INK2, "xtick.color": INK2, "ytick.color": INK2,
+    "axes.grid": True, "grid.color": "#ececec", "grid.linewidth": 0.8, "lines.linewidth": 2,
+    "font.size": 10, "axes.titlesize": 11, "axes.titleweight": "bold", "axes.titlecolor": INK,
+    "legend.frameon": False,
+})
+
+def pct(x, d=0):
+    return f"{100 * x:.{d}f}%"
+
+def table(df, fmt=None, index=False):
+    s = df.style.format(fmt or {}, na_rep="")
+    if not index:
+        s = s.hide(axis="index")
+    return s
+
+D = M.design(P)
+n_rec = len(t.recruits)
+n_use = len(P)
+n_land = len(D)
+share_reg = P["regular"].mean()
+```
+
+## Summary {.unnumbered}
+
+```{python}
+#| label: headline-numbers
+#| include: false
+from scipy.stats import norm
+from lifelines import KaplanMeierFitter
+from lifelines.utils import concordance_index
+
+# Fixed before recruitment, so cannot be caused by the exposure (see section 7.2)
+PRE = ["log_pre_week", "after_launch", "plat_xbox", "plat_steam", "plat_other"]
+
+fits, km_tab, lr = M.km_by(D)
+def km_at(g, day):
+    r = km_tab[(km_tab["regular"] == g) & (km_tab["day_after_landmark"] == day)].iloc[0]
+    return r["retained"]
+med = km_tab[km_tab["day_after_landmark"] == "median"].set_index("regular")["retained"]
+
+def hr_row(m, var="regular"):
+    s = m.summary.loc[var]
+    return s["exp(coef)"], s["exp(coef) lower 95%"], s["exp(coef) upper 95%"]
+def fmt(h):
+    return f"{h[0]:.2f} ({h[1]:.2f}–{h[2]:.2f})"
+
+# activity-drawn sample
+cox_raw, _ = M.cox(D, ["regular"])
+cox_pre, d_pre = M.cox(D, ["regular"] + PRE)
+cox_adj, d_adj = M.cox(D, ["regular"] + M.COVARIATES)
+hr_raw, hr_pre, hr_adj = hr_row(cox_raw), hr_row(cox_pre), hr_row(cox_adj)
+cox_one, _ = M.cox(D, ["regular", "early_days_active"])
+hr_one = hr_row(cox_one)
+
+# typical active player: sampling weights; and the same without the top 5% of weights
+w95 = D["weight"] <= D["weight"].quantile(0.95)
+n_top5 = int((~w95).sum())
+def wfit(cols, df=D):
+    return hr_row(M.cox(df, ["regular"] + cols, weights="weight")[0])
+hr_raw_w, hr_pre_w, hr_adj_w = wfit([]), wfit(PRE), wfit(M.COVARIATES)
+hr_pre_w95 = wfit(PRE, D[w95])
+# players whose exposure is best measured (at least half their early PGCRs checked)
+cov_half = (P.loc[D.index, "pgcr_coverage"] >= 0.5).to_numpy()
+hr_pre_cov = hr_row(M.cox(D[cov_half], ["regular"] + PRE)[0])
+
+# overlap weights (exact balance, no trimming), alone and times the sampling weights
+ow_pre, _ = M.overlap_weights(D, PRE)
+ow_full, _ = M.overlap_weights(D, M.COVARIATES)
+Do = D.assign(ow_pre=ow_pre, ow_full=ow_full,
+              ow_pre_s=ow_pre * D["weight"], ow_full_s=ow_full * D["weight"])
+def owfit(col):
+    return hr_row(M.cox(Do, ["regular"], weights=col)[0])
+hr_ow_pre, hr_ow_full = owfit("ow_pre"), owfit("ow_full")
+hr_ow_pre_s, hr_ow_full_s = owfit("ow_pre_s"), owfit("ow_full_s")
+
+# 1:1 matching: seed 0 for the balance plot; the estimate is the median over 50 seeds
+matched, ps_df, balance, minfo = M.match(D, M.COVARIATES)
+seeds = M.match_seeds(D, M.COVARIATES, range(50))
+hr_m = tuple(seeds[["hr", "lo", "hi"]].median())
+
+# when in follow-up does any difference occur?
+ts = M.time_split_hr(D, PRE)
+ts_w = M.time_split_hr(D, PRE, weights="weight")
+ts_w95 = M.time_split_hr(D[w95], PRE, weights="weight")
+early, early_w, early_w95 = (tuple(x.iloc[0][["hr", "lo", "hi"]]) for x in (ts, ts_w, ts_w95))
+
+est_grid = pd.DataFrame([
+    ("No adjustment", fmt(hr_raw), fmt(hr_raw_w)),
+    ("Total effect: Cox, pre-recruitment measures", fmt(hr_pre), fmt(hr_pre_w)),
+    ("Total effect: overlap weights, pre-recruitment measures", fmt(hr_ow_pre), fmt(hr_ow_pre_s)),
+    ("Beyond engagement: Cox, all covariates", fmt(hr_adj), fmt(hr_adj_w)),
+    ("Beyond engagement: overlap weights, all covariates", fmt(hr_ow_full), fmt(hr_ow_full_s)),
+    ("Beyond engagement: 1:1 matching, median of 50 seeds", fmt(hr_m), "not run"),
+], columns=["Estimate (hazard ratio, 95% CI)", "Activity-drawn sample", "Typical active player (weighted)"])
+
+# early active days as a churn signal
+c_days = concordance_index(D["T"], D["early_days_active"], D["event"])
+hr_days_alone = hr_row(M.cox(D, ["early_days_active"])[0], "early_days_active")[0]
+
+# impact scenarios and test sizes, on the typical player's baseline
+k0 = KaplanMeierFitter().fit(D.loc[D["regular"] == 0, "T"], D.loc[D["regular"] == 0, "event"],
+                             weights=D.loc[D["regular"] == 0, "weight"])
+s0_180 = float(k0.survival_function_at_times(180).iloc[0])
+Z = norm.ppf(0.975) + norm.ppf(0.80)          # 5% two-sided, 80% power
+def n_per_arm(p1, d):
+    p2 = p1 + d
+    return Z ** 2 * (p1 * (1 - p1) + p2 * (1 - p2)) / d ** 2
+scen = pd.DataFrame({
+    "Scenario": ["Activity-drawn sample, total effect", "Typical player, total effect",
+                 "Typical player, lower 95% limit"],
+    "hr": [hr_pre[0], hr_pre_w[0], hr_pre_w[1]],
+})
+scen["gain"] = s0_180 ** scen["hr"] - s0_180       # 180-day gain for a player the feature converts
+scen["itt"] = 0.20 * scen["gain"]                   # if the prompt adds 20 points of formation
+scen["n"] = [n_per_arm(s0_180, d) if d > 0 else np.nan for d in scen["itt"]]
+
+# masking: how strong a hidden confounder would hide a real HR of 0.81
+ev_mask_pre = M.e_value_shift(hr_pre[0], 0.81)
+ev_mask_adj = M.e_value_shift(hr_adj[0], 0.81)
+events = int(D["event"].sum())
+```
+
+**Question.** Do Destiny 2 players who keep playing with the *same* people in
+their first two weeks lapse less? And should the game invest in features that
+create those repeat fireteams?
+
+**Answer: unproven.** The data give no case for funding such features as a
+retention lever, and they cannot rule out a benefit for lighter players.
+`{python} f"{n_rec:,}"` players were each drawn from a random activity in
+September–October 2024 and followed for more than two years. Drawing through
+activities over-represents heavy players. Sampling weights (§2) recover the
+*typical active player*.
+
+- **The raw gap is small.** 90 days after day 14, `{python} pct(km_at(1, 90))`
+  of regular-fireteam players had not lapsed, against `{python} pct(km_at(0, 90))`
+  of other players. Over the whole curve the log-rank test cannot tell the
+  groups apart (p = `{python} f"{lr.p_value:.2f}"`).
+- **Total effect.** Adjusting only for what was fixed before recruitment, the
+  lapse hazard ratio is `{python} fmt(hr_pre)` in the activity-drawn sample. For
+  the typical active player it is `{python} fmt(hr_pre_w)`, a possible benefit.
+  But that estimate rests on the `{python} n_top5` players with the largest
+  weights: without them it is `{python} fmt(hr_pre_w95)`. Players whose
+  exposure is best measured, who are also lighter, lean the same way
+  (`{python} fmt(hr_pre_cov)`). These are hints, not findings (§8).
+- **Beyond engagement.** Holding activity in the first two weeks equal, the
+  hazard ratio is `{python} fmt(hr_adj)`. Overlap weights and matching agree (§8.1–8.2).
+  A regular fireteam predicts nothing that early activity does not already
+  predict. But a fireteam may *cause* some of that activity, so this is a
+  statement about prediction, not proof of no effect.
+- **Any difference is early.** In the first 90 days after day 14 the
+  total-effect hazard ratio is `{python} fmt(early)`. For the typical player it is `{python} fmt(early_w)`, but that rests on the same few heavily weighted players (`{python} fmt(early_w95)` without them). After the first year it is 1 or above.
+- **The exposure is mostly existing friendships.** In this veteran cohort a
+  "regular fireteam" mostly means a standing friend or clan partner. That is
+  not the new repeat group a matchmaking feature would create.
+
+**Recommendation.** Do not fund repeat-fireteam features *as a retention
+lever* on this evidence. If the feature is wanted, the cheap way to learn is a
+cluster-randomised test of a "play again with this fireteam" prompt, aimed at
+lighter players, with active days over 12 weeks as the primary outcome (§9).
+For spotting lapse risk early, a rolling 14-day count of active days is the
+strongest single signal in the data, though a weak one.
+
+## 1. The product question
+
+DESTINY 2 is a live-service game: revenue depends on players staying through
+seasons and buying the next expansion. Social play is the lever designers talk
+about most. Fireteams, clans and matchmaking all cost money to build and staff.
+
+**Question.** Among active players, are those who play with the *same* people
+again in their first two weeks (a *regular fireteam*) less likely to churn?
+Is that a real effect of fireteams, or just a sign that engaged players do
+everything more? **Decision it informs.** Whether to invest in features that
+turn one-off matchmade groups into repeat groups (a "play again with this
+fireteam" prompt, clan suggestions after a good run, LFG that remembers
+people), and how to test that before building it.
+
+This is framed as product analytics: a cohort definition, a churn definition,
+cohort retention curves, a social-engagement funnel, survival models for the
+association, and a selection-effect analysis for how much of it is causal.
+
+## 2. Data and sampling design
+
+```{python}
+#| label: sampling-numbers
+#| include: false
+a = manifest["args"]
+s1, s2, s3 = manifest["stage1"], manifest["stage2"], manifest["stage3"]
+follow_min = P["followup_days"].min()
+```
+
+Data come from the public Bungie.net API in three stages (`crawl.py`):
+
+1. **Recruit a cohort from random activities.** Activity instance ids rise
+   with time, so a binary search finds the id at each week boundary. Random ids
+   between two boundaries are random activities from that week. Each sampled
+   activity's post-game carnage report (PGCR) lists everyone in it, and **one**
+   player is drawn at random. Window: `{python} a["start"]` to
+   `{python} a["end"]`, `{python} a["per_week"]` draws per week, stopping at
+   `{python} f"{s1['recruited']:,}"` players. Taking one player per activity
+   keeps co-players out of the cohort by construction. Taking everyone would
+   oversample friend groups, the very thing being measured.
+2. **Activity history** for each recruit, paged back to a week before
+   recruitment, gives every later activity up to the cut-off: the retention outcome.
+3. **PGCRs for the first 14 days** (a random sample of up to
+   `{python} a["early_pgcrs"]` per player) show who was in the player's
+   fireteam: the exposure.
+
+The study clock starts at each player's sampled activity ("recruitment"). Every
+player has at least `{python} f"{follow_min:.0f}"` days of follow-up.
+The crawl made `{python} f"{manifest['requests']:,}"` requests at 12 requests
+per second or less (Bungie allows about 25), on the stats host Bungie asks
+PGCR traffic to use. Player ids are salted SHA-256 hashes; no names or raw ids
+are stored.
+
+**Who this sample represents.** A random *activity* is not a random *player*.
+Someone who plays 50 activities a week is 50 times as likely to be drawn as
+someone who plays one. So the raw cohort answers "what happens to the players
+behind a typical activity", which skews to heavy players. Section 8 reweights
+by the inverse of each player's estimated chance of being drawn, to answer the
+question for the typical *active player* instead.
+
+## 3. Definitions
+
+| Term | Definition | Why this choice |
+|---|---|---|
+| Recruitment (day 0) | Start time of the randomly sampled activity | A fixed, exposure-free anchor for every player |
+| Active | At least one activity in the period, any mode | Activity history is the only behavioural signal the API gives for every player |
+| **Churn (lapse)** | Start of the first stretch of **`{python} CHURN_GAP_DAYS` days** with no activity. Churn time = last activity before that gap | Four weekly resets. Shorter gaps catch normal breaks between seasons, which in D2 can last weeks. Most lapsed players come back later, so this is a lapse, not an exit. Section 8.5 tests 14 and 56 days |
+| Censored | No such gap before the cut-off: the player is counted as *still playing at their last activity*, not as churned | The first version treated "days to last activity" as retention, scoring players active on the crawl date as if they had left |
+| **Regular fireteam** (exposure) | In the sampled PGCRs from days 0–13, the player shared a **fireteam** (same `fireteamId`, not just the same match) with the same person on **≥ `{python} REGULAR_MIN_DAYS` different UTC days** | Repeating on a different day rules out a single matchmade session; same-fireteam excludes opponents and strangers in public spaces |
+| Landmark | Survival is measured **from day `{python} LANDMARK_DAYS`**, and only for players who had not churned by then | The exposure needs 14 days to observe. Counting those days as survival would credit the exposed group with time they had to survive to be exposed (immortal-time bias) |
+| Oversized activity | A PGCR with more than `{python} MAX_ENTRIES` entries, left out of co-play counts | A 6v6 match lists 12 players. Bigger reports are mostly 6v6 matches with backfill, plus raid checkpoint-bot instances that log thousands of players. Opponents and backfills are not fireteam-mates |
+
+## 4. Validation
+
+Every number below is computed when the report renders, from the same tables
+the analysis uses. `status` reads: **pass** = as expected, **fixed** = a
+problem found and handled (how is in the note), **flag** = worth knowing but
+not fixed, **info** = context.
+
+### 4.1 What was wrong with the first crawl
+
+```{python}
+#| label: v1-audit
+v1c = pd.read_parquet("data/cohort.parquet")
+v1h = pd.read_parquet("data/activity_history.parquet")
+v1e = pd.read_parquet("data/pgcr_entries.parquet")
+v1_ids = []
+with gzip.open("data/raw/pgcrs.jsonl.gz", "rt") as fh:
+    for i, line in enumerate(fh):
+        if i >= 1092:          # the first crawl wrote the first 1,092 lines
+            break
+        d = json.loads(line)
+        v1_ids.append((str(d["instanceId"]), d["r"]["period"], len(d["r"]["entries"])))
+v1raw = pd.DataFrame(v1_ids, columns=["instance_id", "period", "n"])
+stage1 = v1raw[~v1raw["instance_id"].isin(v1h["instance_id"])]
+late_start = (v1h.groupby("player_id")["period"].min()
+              - v1c.set_index("player_id")["recruited_at"]).dt.total_seconds() / 86400
+biggest = v1e.groupby("instance_id").size().max()
+censored_v1 = (v1c["last_seen"] > v1c["last_seen"].max() - pd.Timedelta(days=CHURN_GAP_DAYS)).sum()
+
+v1 = pd.DataFrame([
+    ["Cohort size", f"{len(v1c)} players from {len(stage1)} sampled activities",
+     "Recruitment skipped any sampled activity already in the archive, so re-runs recruited almost nobody",
+     "Recruit from archived PGCRs too"],
+    ["Sample window", f"sampled PGCRs dated {stage1['period'].min()[:10]} to {stage1['period'].max()[:10]}",
+     "Earlier runs appended to one archive; nothing tied a sampled PGCR to the requested window",
+     "Recruits must fall inside [start, end)"],
+    ["History truncation", f"{(late_start > 1).sum()} of {len(v1c)} histories start {late_start[late_start > 1].round(1).tolist()} days after recruitment",
+     "Paging stopped at 8 pages per character; heavy players lost their first weeks",
+     "Page back to recruitment; record completeness"],
+    ["Co-play inflation", f"one PGCR contributed {biggest:,} 'co-players'",
+     "All PGCR entries counted, including opponents and raid checkpoint-bot instances",
+     f"Same fireteamId only; drop PGCRs with >{MAX_ENTRIES} entries"],
+    ["Censoring", f"{censored_v1} of {len(v1c)} were active in the last {CHURN_GAP_DAYS} days of data",
+     "days_retained = last activity - recruitment, so still-active players looked like early leavers",
+     "Survival analysis with censoring"],
+], columns=["Problem", "Evidence in first crawl", "Cause", "Fix"])
+table(v1)
+```
+
+### 4.2 Checks on the analysis data
+
+```{python}
+#| label: checks
+table(checks[["area", "check", "result", "status", "note"]])
+```
+
+### 4.3 Reconciliation with a published figure
+
+The Bungie API publishes no player totals, so the closest public figure is
+Steam's monthly average concurrent players (SteamCharts). The two are not the
+same quantity. A fixed cohort can only shrink, while Steam counts include new
+and returning players. They should still rise and fall together at content
+launches and droughts. If they did not, the history crawl would be suspect.
+
+```{python}
+#| label: fig-reconcile
+#| fig-cap: "Monthly share of the cohort that played at least once, against Steam's monthly average players, both indexed to November 2024 (the first month after recruitment) = 100."
+steam = pd.read_csv("reference/steamcharts_monthly.csv", comment="#")
+steam["month"] = pd.PeriodIndex(steam["month"], freq="M")
+hm = t.history.assign(month=t.history["period"].dt.tz_convert(None).dt.to_period("M"))
+mau = hm.groupby("month")["player_id"].nunique() / n_use
+last_full = pd.Period(t.t_end.tz_convert(None), "M") - 1
+# start after the last recruit: October still contains recruitment itself
+mau = mau[(mau.index >= pd.Period("2024-11", "M")) & (mau.index <= last_full)]
+rec = steam.set_index("month")["avg_players"].reindex(mau.index)
+idx = pd.DataFrame({"cohort": 100 * mau / mau.iloc[0], "steam": 100 * rec / rec.iloc[0]})
+chg = idx.pct_change().dropna()
+corr = chg["cohort"].corr(chg["steam"])
+
+fig, ax = plt.subplots()
+x = idx.index.to_timestamp()
+ax.plot(x, idx["cohort"], color=BLUE, label="Cohort: share active in month")
+ax.plot(x, idx["steam"], color=ORANGE, label="Steam: average players")
+for col, c in (("cohort", BLUE), ("steam", ORANGE)):
+    ax.annotate(f"{idx[col].iloc[-1]:.0f}", (x[-1], idx[col].iloc[-1]), xytext=(4, 0),
+                textcoords="offset points", color=INK2, va="center", fontsize=9)
+ax.set_ylabel("Index, Nov 2024 = 100")
+ax.legend(loc="upper left")
+plt.show()
+```
+
+The two series rise and fall together. The correlation of their
+month-on-month changes is `{python} f"{corr:.2f}"`. Both dip in the same quiet
+months and jump at the same content launches, including the large spike in
+June 2026. They differ in two expected ways:
+
+- **The cohort drifts down** (to `{python} f"{idx['cohort'].iloc[-1]:.0f}"`),
+  while Steam does not. A fixed cohort can only lose players, but Steam's count
+  is refilled by new and returning players.
+- **The cohort swings less.** It counts anyone who played at least once that
+  month, which reacts less to a launch than average concurrent players do.
+
+So the history crawl passes this check. The check cannot confirm absolute
+levels, because no public source publishes them.
+
+## 5. Cohort retention
+
+### 5.1 Weekly cohorts
+
+```{python}
+#| label: fig-cohort-heatmap
+#| fig-cap: "Share of each weekly recruitment cohort active in each week after recruitment. Week 0 contains the sampled activity, so it is 100% by construction."
+act, max_week = t.weekly
+WEEKS = 13
+grid = act[act["week"] < WEEKS].assign(active=1).pivot_table(
+    index="player_id", columns="week", values="active", fill_value=0)
+grid = grid.reindex(P.index, fill_value=0)
+coh = P["recruited_at"].dt.tz_convert(None).dt.to_period("W-SUN").dt.start_time
+heat = grid.groupby(coh.values).mean()
+heat.index = [f"{d:%b %d}  (n={(coh == d).sum()})" for d in heat.index]
+
+fig, ax = plt.subplots(figsize=(8, 3.8))
+im = ax.imshow(heat.values, cmap="Blues", vmin=0, vmax=1, aspect="auto")
+ax.set_xticks(range(WEEKS), [str(w) for w in range(WEEKS)])
+ax.set_yticks(range(len(heat)), heat.index)
+ax.set_xlabel("Weeks since recruitment")
+ax.grid(False)
+for i in range(heat.shape[0]):
+    for j in range(1, heat.shape[1], 2):
+        v = heat.values[i, j]
+        ax.text(j, i, f"{100 * v:.0f}", ha="center", va="center", fontsize=8,
+                color="white" if v > 0.6 else INK)
+fig.colorbar(im, ax=ax, format=mtick.PercentFormatter(1.0), fraction=0.03)
+plt.show()
+pre_launch = np.array([d < pd.Timestamp("2024-10-07") for d in sorted(coh.unique())])
+h1, h12 = heat.iloc[:, 1].mean(), heat.iloc[:, 12].mean()
+h12_pre, h12_post = heat.iloc[pre_launch, 12].mean(), heat.iloc[~pre_launch, 12].mean()
+hr_launch = cox_adj.summary.loc["after_launch", "exp(coef)"]
+# same calendar month, so the comparison is not just "a later month"
+hm2 = t.history.assign(month=t.history["period"].dt.tz_convert(None).dt.to_period("M"))
+same = {}
+for mo in ("2024-12", "2025-01", "2025-02"):
+    ids = set(hm2.loc[hm2["month"] == pd.Period(mo, "M"), "player_id"])
+    same[mo] = [P.index[P["after_launch"] == g].isin(list(ids)).mean() for g in (0, 1)]
+same = pd.DataFrame(same, index=["pre", "post"]).T
+```
+
+Every weekly cohort loses players at a similar pace. On average
+`{python} pct(h1)` are active in week 1 after recruitment and `{python} pct(h12)`
+in week 12. The cohorts recruited from the Episode Revenant launch week on
+(8 October 2024) look worse in week 12: `{python} pct(h12_post)` active,
+against `{python} pct(h12_pre)` for the five earlier cohorts. But their week 12
+falls in a different month (January rather than December), so part of that
+gap is the calendar.
+
+In the same calendar month the gap is a few points. In December 2024,
+`{python} pct(same.loc["2024-12", "pre"])` of earlier recruits played, against
+`{python} pct(same.loc["2024-12", "post"])` of launch-period recruits. In
+January 2025 the figures were `{python} pct(same.loc["2025-01", "pre"])` and
+`{python} pct(same.loc["2025-01", "post"])`, and in February 2025
+`{python} pct(same.loc["2025-02", "pre"])` and `{python} pct(same.loc["2025-02", "post"])`.
+That fits a launch drawing back some players who drift off again sooner.
+Launch timing is a covariate in every model below.
+
+### 5.2 Long-run weekly retention, by exposure
+
+```{python}
+#| label: fig-weekly-by-exposure
+#| fig-cap: "Share of players active in each week after recruitment, by whether they had a regular fireteam in days 0–13. Only weeks every player was observed for."
+W = int(max_week.min())
+full = act[(act["week"] >= 2) & (act["week"] <= W)]
+wk = (full.assign(active=1).pivot_table(index="player_id", columns="week", values="active", fill_value=0)
+      .reindex(P.index, fill_value=0))
+curve = wk.groupby(P["regular"]).mean().T
+fig, ax = plt.subplots()
+for g in (1, 0):
+    lab, c = REG[g]
+    ax.plot(curve.index, curve[g], color=c, label=f"{lab} (n={int((P['regular'] == g).sum())})")
+ax.yaxis.set_major_formatter(mtick.PercentFormatter(1.0))
+ax.set_xlabel("Weeks since recruitment")
+ax.set_ylabel("Active that week")
+ax.set_ylim(0, 1)
+ax.legend()
+plt.show()
+wk52 = curve.loc[52] if 52 in curve.index else None
+```
+
+For the first year, regular-fireteam players are more active in every week.
+In week 2, `{python} pct(curve.loc[2, 1])` of them played, against
+`{python} pct(curve.loc[2, 0])` of other players. In week 52 the figures are
+`{python} pct(curve.loc[52, 1])` and `{python} pct(curve.loc[52, 0])`. The gap
+closes in the second year, and by week `{python} W` the two groups are level
+(`{python} pct(curve.loc[W, 1])` and `{python} pct(curve.loc[W, 0])`).
+
+This chart only describes the groups. It includes players who left before
+day 14, and it does not hold engagement equal. It shows how big the raw
+association is, which sections 7 and 8 then try to explain.
+
+## 6. The social funnel (first 14 days)
+
+```{python}
+#| label: fig-funnel
+#| fig-cap: "Nested funnel of social engagement in each player's first 14 days. Each bar is a subset of the one above it."
+P["retained_180"] = (P["churn_day"] > 180).astype(int)
+usable = P.index
+st = pd.DataFrame(index=usable)
+st["s1"] = True
+st["s2"] = P["early_days_active"] >= 2
+st["s3"] = st["s2"] & (P["n_grouped"] >= 1)
+st["s4"] = st["s3"] & (P["regular"] == 1)
+names = ["Usable history (public, complete)", "Came back on a 2nd day", "Played in a fireteam with someone",
+         f"Same fireteam-mate on {REGULAR_MIN_DAYS}+ days"]
+counts = [n_rec] + [int(st[c].sum()) for c in ["s1", "s2", "s3", "s4"]]
+labels = ["Recruited"] + names
+fig, ax = plt.subplots(figsize=(8, 3.2))
+y = np.arange(len(counts))[::-1]
+ax.barh(y, counts, color=BLUE, height=0.62)
+for yi, c, prev in zip(y, counts, [None] + counts[:-1]):
+    txt = f"{c:,}" + ("" if prev is None else f"   ({c / prev:.0%} of previous)")
+    ax.text(c + n_rec * 0.01, yi, txt, va="center", fontsize=9, color=INK)
+ax.set_yticks(y, labels)
+ax.set_xlim(0, n_rec * 1.35)
+ax.grid(axis="y", visible=False)
+ax.set_xlabel("Players")
+plt.show()
+
+# where players stop in the funnel, and what happens to them
+stop = pd.Series("Usable history only", index=usable)
+stop[st["s2"]] = "Came back, never grouped"
+stop[st["s3"]] = "Grouped, no repeat mate"
+stop[st["s4"]] = "Regular fireteam"
+order = ["Usable history only", "Came back, never grouped", "Grouped, no repeat mate", "Regular fireteam"]
+fun = (P.groupby(stop)
+       .agg(players=("retained_180", "size"), retained_180=("retained_180", "mean"),
+            median_days_active=("early_days_active", "median"),
+            median_activities=("n_early", "median"))
+       .reindex(order).reset_index(names="Furthest stage reached"))
+F = fun.set_index("Furthest stage reached")
+table(fun, {"retained_180": "{:.0%}", "median_days_active": "{:.0f}", "median_activities": "{:.0f}"})
+```
+
+Most players get far down the funnel. `{python} pct(st["s2"].mean())` came
+back on a second day, and `{python} pct(st["s4"].mean())` formed a regular
+fireteam. Each stage further down keeps more players: 180-day retention rises
+from `{python} pct(F.loc["Usable history only", "retained_180"])` for players
+who never came back to `{python} pct(F.loc["Regular fireteam", "retained_180"])`
+for regular fireteams.
+
+But each step down also means *more play*. Median active days rise from
+`{python} f"{F.loc['Usable history only', 'median_days_active']:.0f}"` to
+`{python} f"{F.loc['Regular fireteam', 'median_days_active']:.0f}"`, and median
+activities from `{python} f"{F.loc['Usable history only', 'median_activities']:.0f}"` to
+`{python} f"{F.loc['Regular fireteam', 'median_activities']:.0f}"`. The funnel
+alone cannot say whether the fireteam or the extra play drives retention.
+Sections 7 and 8 separate the two.
+
+The funnel's 180-day retention counts from day 0, so it includes players who
+left in their first two weeks. The survival models start at day 14.
+
+## 7. Survival: how long do players last?
+
+### 7.1 Kaplan–Meier
+
+**Why Kaplan–Meier.** `{python} pct((P["event"] == 0).mean(), 1)` of players
+never had a 28-day gap before the cut-off. Their churn time is unknown, only
+bounded below. KM uses those censored players correctly: they count as
+"at risk" until their last activity. A simple
+"% churned" would either drop them or count them as retained forever.
+*Assumptions:* censoring is unrelated to churn risk (true here: censoring is
+set by the crawl date, not by the player), and players recruited in different
+weeks share one survival curve (checked by weekly strata in the Cox model).
+
+```{python}
+#| label: fig-km
+#| fig-cap: "Kaplan–Meier survival (not yet churned) from day 14, by first-14-day fireteam status, with 95% confidence bands."
+fig, ax = plt.subplots()
+for g in (1, 0):
+    lab, c = REG[g]
+    f = fits[g]
+    sf = f.survival_function_.iloc[:, 0]
+    ci = f.confidence_interval_survival_function_
+    ax.step(sf.index, sf.values, where="post", color=c, label=f"{lab} (n={int((D['regular'] == g).sum())})")
+    ax.fill_between(ci.index, ci.iloc[:, 0], ci.iloc[:, 1], step="post", color=c, alpha=0.15, lw=0)
+ax.yaxis.set_major_formatter(mtick.PercentFormatter(1.0))
+ax.set_ylim(0, 1)
+ax.set_xlabel(f"Days after day {LANDMARK_DAYS}")
+ax.set_ylabel("Not yet churned")
+ax.legend()
+plt.show()
+kt = km_tab.copy()
+kt["group"] = kt["regular"].map({1: "Regular fireteam", 0: "No regular fireteam"})
+kt = kt[kt["day_after_landmark"] != "median"].pivot(index="day_after_landmark", columns="group", values="retained")
+kt["Difference (points)"] = 100 * (kt["Regular fireteam"] - kt["No regular fireteam"])
+table(kt.reset_index().rename(columns={"day_after_landmark": "Days after day 14"}),
+      {"Regular fireteam": "{:.1%}", "No regular fireteam": "{:.1%}", "Difference (points)": "{:+.1f}"})
+```
+
+Log-rank test: χ² = `{python} f"{lr.test_statistic:.1f}"`, p = `{python} f"{lr.p_value:.2g}"`.
+
+Without adjustment, regular-fireteam players last a little longer. The median
+time to churn after day 14 is `{python} f"{med[1]:.0f}"` days for them and
+`{python} f"{med[0]:.0f}"` days for other players. The gap is widest in the
+first few months and gone by the second year. The log-rank test does not
+separate the curves. Before any adjustment, the raw advantage is modest at
+best.
+
+### 7.2 Cox proportional hazards
+
+**Why Cox.** KM compares two groups but cannot hold anything else equal. Cox
+regression estimates the lapse hazard ratio for a regular fireteam with other
+measures held equal, without assuming a shape for the baseline curve.
+*Assumptions:* (1) proportional hazards, tested below and checked by
+splitting follow-up; (2) log-linear covariate effects (counts are logged);
+(3) no unmeasured confounding, which is *not* testable (section 8). A small
+ridge penalty (0.01) keeps the fit stable. Removing it, or raising it tenfold,
+moves the regular-fireteam hazard ratio by less than 0.03.
+
+**Two adjustment sets, because timing matters.** Early activity (days 0–13) is
+measured in the same window as the exposure. It can be a *confounder*: keen
+players both form fireteams and stay. It can also be a *mediator*: a fireteam
+brings a player back on more days, and that keeps them playing. The data cannot
+tell which, and it is probably both. So the report gives two estimates and
+says which question each answers:
+
+- **Total effect.** This adjusts only for what was fixed before recruitment:
+  prior-week activity, platform and launch timing. It answers the product
+  question: what is a regular fireteam worth, including through the extra play
+  it brings? It may leave some confounding by keenness in.
+- **Beyond engagement.** This also adjusts for activity, playtime and mode mix
+  in days 0–13. It answers a narrower question: does a fireteam predict
+  anything beyond how much a player already plays? If fireteams work by
+  bringing players back more often, this estimate hides it. It can also bias
+  toward harm. Among players with the same number of active days, those with a
+  fireteam needed less commitment of their own to get there (collider bias).
+
+The first draft of this report used only the second set. The adversarial
+review (appendix) showed why that is not enough.
+
+```{python}
+#| label: cox
+rows = []
+for name, m in (("Unadjusted", cox_raw), ("Total effect (pre-recruitment measures)", cox_pre),
+                ("Beyond engagement (all covariates)", cox_adj)):
+    s = m.summary.loc["regular"]
+    rows.append([name, s["exp(coef)"], s["exp(coef) lower 95%"], s["exp(coef) upper 95%"], s["p"]])
+hr_tab = pd.DataFrame(rows, columns=["Model", "Hazard ratio", "95% low", "95% high", "p"])
+table(hr_tab, {"Hazard ratio": "{:.2f}", "95% low": "{:.2f}", "95% high": "{:.2f}", "p": "{:.2g}"})
+```
+
+```{python}
+#| label: cox-full
+#| code-summary: "Full adjusted model"
+full = cox_adj.summary[["exp(coef)", "exp(coef) lower 95%", "exp(coef) upper 95%", "p"]].copy()
+full.index = [M.LABELS.get(i, i) for i in full.index]
+full.columns = ["Hazard ratio", "95% low", "95% high", "p"]
+table(full.reset_index(names="Covariate"),
+      {"Hazard ratio": "{:.2f}", "95% low": "{:.2f}", "95% high": "{:.2f}", "p": "{:.2g}"})
+```
+
+```{python}
+#| include: false
+cs = cox_adj.summary
+hr_xbox = cs.loc["plat_xbox", "exp(coef)"]
+corr_days = D[["early_days_active", "log_n_early", "log_early_hours"]].corr().iloc[0, 1:].min()
+```
+
+Unadjusted, the hazard ratio is `{python} f"{hr_raw[0]:.2f}"`. The total
+effect is `{python} fmt(hr_pre)`. Beyond engagement it is
+`{python} fmt(hr_adj)`. The step from the second to the third is what holding
+early activity equal does.
+
+The strongest single predictor of lapse is the number of active days in days
+0–13. On its own, each extra active day goes with a hazard
+`{python} pct(1 - hr_days_alone)` lower. It is still a weak predictor: its
+concordance index is `{python} f"{c_days:.2f}"`, where 0.5 is a coin flip.
+Activities, hours and PGCRs sampled all correlate with active days at
+r ≥ `{python} f"{corr_days:.2f}"`, so their separate hazard ratios in the full
+model cannot be read one by one. Of the other covariates, Xbox players lapse
+more slowly than PlayStation players (HR `{python} f"{hr_xbox:.2f}"`), and
+players recruited after the launch lapse faster (HR `{python} f"{hr_launch:.2f}"`).
+
+```{python}
+#| label: ph-test
+ph = M.ph_test(cox_adj, d_adj)
+ph.index = [M.LABELS.get(i, i) for i in ph.index]
+ph_reg_p = ph.loc[M.LABELS["regular"], "p"]
+table(ph.reset_index(names="Covariate").rename(columns={"test_statistic": "Schoenfeld χ²"}),
+      {"Schoenfeld χ²": "{:.2f}", "p": "{:.2g}"})
+```
+
+```{python}
+#| label: time-split
+tt = ts[["days", "at_risk", "events"]].copy()
+tt["Total effect, activity-drawn"] = [fmt(r) for r in ts[["hr", "lo", "hi"]].to_numpy()]
+tt["Total effect, typical player"] = [fmt(r) for r in ts_w[["hr", "lo", "hi"]].to_numpy()]
+tt.columns = ["Days after day 14", "At risk", "Lapses"] + list(tt.columns[3:])
+table(tt)
+```
+
+**Proportional hazards.** The Schoenfeld test gives p =
+`{python} f"{ph_reg_p:.2f}"` for regular fireteam. That is not a clear
+violation, but the test has little power. Splitting follow-up shows why one
+ratio is not enough. In the first 90 days after day 14 the total-effect hazard
+ratio is `{python} fmt(early)`, and for the typical player `{python} fmt(early_w)`.
+After a year it is above 1. The late rise is mostly depletion: the players
+still at risk after a year are the most committed in both groups. It is not
+harm. The early period is the part a 90-day product KPI would see.
+
+## 8. Is it the fireteam, or the player? (selection effect)
+
+The worry: players who were going to stay anyway (keen, social, in a clan)
+are the ones who form regular fireteams. Then fireteams *predict* retention
+without *causing* it, and a feature that pushes people into repeat groups
+would do less than the correlation suggests. The opposite worry matters just
+as much: adjusting for the wrong things can hide a real effect (§7.2).
+
+### 8.1 The estimates at a glance
+
+```{python}
+#| label: grid
+ess_w = D["weight"].sum() ** 2 / (D["weight"] ** 2).sum()
+table(est_grid)
+```
+
+In the activity-drawn sample, no estimate suggests a benefit. For the typical
+active player, the total-effect estimates lean protective:
+`{python} fmt(hr_pre_w)` with Cox and `{python} fmt(hr_ow_pre_s)` with overlap
+weights.
+
+That lean is fragile. The sampling weights are uneven: their effective sample
+size is `{python} f"{ess_w:.0f}"` of `{python} f"{n_land:,}"`. Dropping the
+`{python} n_top5` players with the largest weights moves the weighted total
+effect to `{python} fmt(hr_pre_w95)`. Over the first 90 days it moves from
+`{python} fmt(early_w)` to `{python} fmt(early_w95)`. The weights are also
+coarse. They are estimated from one week of history, so every player with no
+activity that week gets the same weight, the largest one. The typical-player
+benefit is a hint carried by a few dozen light players. It is not a finding.
+
+### 8.2 Propensity matching and overlap weights
+
+**Why matching and weighting, on top of Cox.** Cox adjusts by extrapolating a
+linear model across very different players. Propensity methods instead
+compare players who were equally likely to form a regular fireteam, and they
+let balance be *checked* rather than assumed (standardised mean differences
+below 0.1).
+
+*Matching:* a logistic propensity model; 1:1 nearest neighbour on the logit,
+without replacement, caliper 0.2 SD; Cox on the pairs with pair-clustered
+errors. Greedy matching depends on the random order in which treated players
+are taken, so the estimate is the median over 50 orders.
+
+*Overlap weights* (Li, Morgan and Zaslavsky, 2018): each player is weighted by
+the probability of the *other* group's status. This uses everyone, balances
+every covariate in the propensity model exactly, and needs no trimming.
+
+*Assumptions:* no unmeasured confounders (neither method fixes this) and
+overlap.
+
+```{python}
+#| label: fig-balance
+#| fig-cap: "Covariate balance before and after 1:1 matching (first of the 50 matching orders; absolute standardised mean difference). The dashed line is the usual 0.1 threshold."
+b = balance.assign(before=balance["smd_before"].abs(), after=balance["smd_after"].abs()).sort_values("before")
+fig, ax = plt.subplots(figsize=(8, 4.2))
+yy = np.arange(len(b))
+ax.hlines(yy, b["after"], b["before"], color=GREY, lw=1)
+ax.scatter(b["before"], yy, color=ORANGE, s=40, zorder=3, label="Before matching")
+ax.scatter(b["after"], yy, color=BLUE, s=40, zorder=3, label="After matching")
+ax.axvline(0.1, color=INK2, ls="--", lw=1)
+ax.set_yticks(yy, b["covariate"])
+ax.set_xlabel("|Standardised mean difference|")
+ax.legend(loc="lower right")
+plt.show()
+```
+
+The first matching order paired `{python} minfo['matched_pairs']` of the
+`{python} minfo['treated']` regular-fireteam players. The largest |SMD| after
+matching is `{python} f"{balance['smd_after'].abs().max():.3f}"`. Across the 50
+orders, the matched hazard ratio runs from `{python} f"{seeds['hr'].min():.2f}"`
+to `{python} f"{seeds['hr'].max():.2f}"`, with a median of
+`{python} f"{hr_m[0]:.2f}"`. A nominally significant *harm* appears in
+`{python} int((seeds['lo'] > 1).sum())` of the 50 orders. That spread is why no single
+matched run should be quoted.
+
+Matching also drops the most engaged regular-fireteam players, who have no
+lookalike among the `{python} int((D['regular'] == 0).sum())` controls. So it
+describes the less-engaged regulars. Overlap weights use everyone. They give
+`{python} fmt(hr_ow_full)` beyond engagement and `{python} fmt(hr_ow_pre)` for
+the total effect.
+
+### 8.3 Could a hidden confounder be masking a benefit?
+
+Matching and weighting balance only what was measured. Clan membership,
+friends-list size and account age are not in the data.
+
+The usual E-value (VanderWeele and Ding, 2017) asks how strong a confounder
+would have to be to explain an effect *away*. With estimates near 1, there is
+nothing to explain away. The question that matters runs the other way: could a
+hidden factor be *masking* a real benefit?
+
+Suppose the true hazard ratio were 0.81, the smallest this study could
+reliably detect. For it to show up as the observed total effect, a confounder
+would need a risk-ratio association of about `{python} f"{ev_mask_pre:.2f}"`
+with both fireteam status and lapse. For the beyond-engagement estimate the
+figure is about `{python} f"{ev_mask_adj:.2f}"`. Both are modest. The analysis
+itself can also create masking, through the collider path in §7.2. So the null
+result is compatible with a moderate real benefit.
+
+### 8.4 Season-launch check, and why it is not a natural experiment
+
+```{python}
+#| label: launch
+rows = []
+for flag, name in ((0, "Recruited before Episode Revenant (8 Oct 2024)"), (1, "Recruited after launch")):
+    d = D[D["after_launch"] == flag]
+    pre_cols = [c for c in PRE if c != "after_launch"]
+    full_cols = [c for c in M.COVARIATES if c != "after_launch"]
+    rows.append([name, len(d), int(d["regular"].sum()),
+                 fmt(hr_row(M.cox(d, ["regular"] + pre_cols)[0])),
+                 fmt(hr_row(M.cox(d, ["regular"] + full_cols)[0]))])
+launch = pd.DataFrame(rows, columns=["Cohort", "Players", "Regular", "Total effect", "Beyond engagement"])
+table(launch)
+```
+
+The recruitment window spans the 8 October 2024 launch of Episode Revenant.
+The plan considered treating the launch as a natural experiment. It cannot
+identify the fireteam effect, because a launch changes *everything at once*
+(new content, returning players, marketing), not fireteam formation alone.
+There is no instrument here that moves fireteams without moving engagement.
+
+What the launch split *can* do is check stability. If the association were an
+artefact of one content period, it would differ sharply between players
+recruited in a drought and players recruited at a launch. It does not: the two
+cohorts' intervals overlap heavily.
+
+### 8.5 Sensitivity
+
+Each row changes one thing and reports both estimands.
+
+```{python}
+#| label: sensitivity
+def both(df, label, drop=(), **kw):
+    out = [label]
+    for cols in (PRE, M.COVARIATES):
+        c = [x for x in cols if x not in drop]
+        out.append(fmt(hr_row(M.cox(df, ["regular"] + c, **kw)[0])))
+    return out + [len(df)]
+
+rows = [both(D, "Main analysis (28-day lapse gap)")]
+for gap in (14, 56):
+    Pg = P.copy()
+    Pg["churn_day"], Pg["event"] = Pg[f"churn_day_{gap}"], Pg[f"event_{gap}"]
+    Pg["landmark"] = Pg["churn_day"] >= LANDMARK_DAYS
+    Pg["T"] = Pg["churn_day"] - LANDMARK_DAYS
+    rows.append(both(M.design(Pg), f"Lapse gap {gap} days"))
+rows.append(both(D, "Weighted to the typical active player", weights="weight"))
+rows.append(both(D[w95], f"Weighted, without the top 5% of weights", weights="weight"))
+rows.append(both(D, "Stratified by recruitment week", drop=("after_launch",), strata="week_stratum"))
+cov = P.loc[D.index, "pgcr_coverage"]
+rows.append(both(D[(cov >= 0.99).to_numpy()], "Only players whose every early PGCR was checked"))
+rows.append(both(D[(cov >= 0.5).to_numpy()], "Players with at least half their early PGCRs checked"))
+tm = P.loc[D.index, "top_mate_days"]
+alt = {"Exposure: same mate seen 12+ hours apart": P.loc[D.index, "regular_12h"] == 1,
+       "Exposure: any fireteam play in days 0-13": P.loc[D.index, "n_grouped"] >= 1,
+       "Exposure: 2+ regular fireteam-mates": P.loc[D.index, "n_regular"] >= 2,
+       "Exposure: top mate on 5+ days": tm >= 5}
+alt_share = {}
+for name, flag in alt.items():
+    alt_share[name] = flag.mean()
+    rows.append(both(D.assign(regular=flag.astype(int).to_numpy()), name))
+sens = pd.DataFrame(rows, columns=["Variant", "Total effect", "Beyond engagement", "Players"])
+table(sens, {"Players": "{:,}"})
+```
+
+```{python}
+#| label: weighted-prevalence
+#| include: false
+w_share_reg = np.average(P["regular"], weights=P["weight"])
+w_ret180 = np.average(P["retained_180"], weights=P["weight"])
+returned = P.loc[P["event"] == 1, "returned"].mean()
+S = sens.set_index("Variant")
+prev_low = P.loc[P["pgcr_coverage"] < 0.35, "regular"].mean()
+prev_full = P.loc[P["pgcr_coverage"] >= 0.99, "regular"].mean()
+reg_early = P.loc[~P["landmark"], "regular"].mean()
+```
+
+- **The lapse definition does not matter.** A 14- or 56-day gap gives the same
+  answer. This is worth testing because a 28-day gap marks a *lapse*, not a
+  permanent exit: `{python} pct(returned)` of the players counted as lapsed
+  were seen playing again later.
+- **The dose-response runs the wrong way, but only beyond engagement.** For a
+  top mate seen on 5+ days, the beyond-engagement estimate is
+  `{python} S.loc["Exposure: top mate on 5+ days", "Beyond engagement"]`, which
+  looks like harm. The total effect is
+  `{python} S.loc["Exposure: top mate on 5+ days", "Total effect"]`. The harm
+  appears only when early activity is held equal. That fits the collider bias
+  in §7.2 better than fireteams driving players away.
+- **Exposure coverage: the strongest hint of a benefit.** Players whose early
+  PGCRs were all, or at least half, checked have the best-measured exposure.
+  Their total effects are
+  `{python} S.loc["Only players whose every early PGCR was checked", "Total effect"]`
+  and `{python} S.loc["Players with at least half their early PGCRs checked", "Total effect"]`,
+  both below 1. Two cautions. These are lighter players: high coverage means
+  few early activities, so the subset is selected on days 0–13 activity, the
+  same variable that complicates §7.2. And the beyond-engagement estimates in
+  the same subsets are not significant. Still, this and the weighted estimates
+  reach lighter players by different routes and point the same way. If
+  fireteams help, it is lighter players they help.
+- **Weights.** Reweighting changes the *level* of the numbers more than the
+  comparison. The share with a regular fireteam is `{python} pct(share_reg)`
+  unweighted and `{python} pct(w_share_reg)` weighted. Day-180 retention is
+  `{python} pct(P["retained_180"].mean())` unweighted and `{python} pct(w_ret180)`
+  weighted, because lighter players are both less social and less sticky.
+- **Other exposure definitions** change little:
+  - a mate seen 12+ hours apart, which rules out one session across midnight
+    UTC;
+  - any fireteam play (`{python} pct(alt_share["Exposure: any fireteam play in days 0-13"])`
+    of players);
+  - two or more regular mates (`{python} pct(alt_share["Exposure: 2+ regular fireteam-mates"])`).
+
+### 8.6 What "regular fireteam" actually measures
+
+A `fireteamId` is supposed to identify one group in one activity. In this data,
+`{python} pct(t.standing_party_share)` of fireteam ids appear in more than one
+sampled activity, so many are standing parties that move between activities
+together. In a veteran cohort, a "regular fireteam" therefore mostly means an
+existing friend or clan partner. A feature that turns matchmade strangers into
+repeat groups would create something different.
+
+The exposure is also measured from a sample of at most 40 PGCRs per player,
+and the error is not random. Among players with under 35% of their early PGCRs
+checked, `{python} pct(prev_low)` are flagged regular. Among players with every
+PGCR checked, `{python} pct(prev_full)` are. Coverage and regular status both
+rise with engagement. So misclassification need not simply pull estimates
+toward 1, and its direction is unknown.
+
+## 9. Recommendation
+
+**On this evidence, do not fund repeat-fireteam features as a retention lever.
+The question is not closed for lighter players. If the feature is wanted,
+test it cheaply and properly.**
+
+1. **What the evidence supports.** Heavier players dominate an activity-drawn
+   sample. Among them, a regular fireteam predicts no lower lapse, by any of
+   the estimates in §8.1. For the typical active player the total effect leans
+   protective, but a few dozen heavily weighted players carry it, and it is
+   concentrated in the first 90 days. Players with the best-measured exposure,
+   who are also lighter, lean the same way (§8.5). There is no case among
+   established players. For lighter ones the effect is unproven, but the hints
+   are consistent enough to be worth a test.
+
+2. **Expected impact, under each reading.** Among typical active players
+   without a regular fireteam, `{python} pct(s0_180)` have not lapsed 180 days
+   after day 14. The table shows what each estimate would be worth for a player
+   the feature turns into a regular. It also shows the effect if a prompt raised
+   regular-fireteam formation by 20 points, and the players per arm needed to
+   detect that on 180-day lapse (5% significance, 80% power).
+
+```{python}
+#| label: power
+#| echo: false
+pw = scen.assign(gain=100 * scen["gain"], itt=100 * scen["itt"])
+pw.columns = ["Reading", "Hazard ratio", "Gain per converted player (points)",
+              "Effect at +20 points formation (points)", "Players per arm, 180-day lapse"]
+table(pw, {"Hazard ratio": "{:.2f}", "Gain per converted player (points)": "{:+.1f}",
+           "Effect at +20 points formation (points)": "{:+.2f}",
+           "Players per arm, 180-day lapse": "{:,.0f}"})
+```
+
+```{python}
+#| include: false
+# spread of active days over 12 weeks after day 14, for the test's primary metric
+hd = t.history[t.history["player_id"].isin(D.index)]
+win = hd[(hd["day"] >= LANDMARK_DAYS) & (hd["day"] < LANDMARK_DAYS + 84)]
+days84 = win.groupby("player_id")["period"].apply(lambda s: s.dt.date.nunique()).reindex(D.index).fillna(0)
+sd84 = np.sqrt(np.cov(days84, aweights=D["weight"]))
+mde = {n: Z * np.sqrt(2) * sd84 / np.sqrt(n) for n in (5_000, 20_000, 50_000)}
+```
+
+3. **If the feature is wanted, run an encouragement test, designed this way.**
+   - **Randomise clusters, not players.** Randomise by clan or connected
+     co-play group. A prompted player pulls friends in the control arm into
+     repeat groups too, which would shrink the measured difference.
+   - **Population.** Players without a regular fireteam, weighted toward
+     lighter players, where the hint of a benefit is.
+   - **Primary outcome.** The prompt's intent-to-treat effect on active days
+     over the 12 weeks after randomisation. It is fast, continuous, and what a
+     product team actually funds. Lapse hazard is secondary. Season-pass or
+     expansion purchases are a guardrail.
+   - **Check that the prompt works.** Measure the share forming a regular
+     fireteam in each arm. About half form one without help, so the prompt's
+     effect is the *difference* between arms.
+   - **Do not divide one by the other.** The ratio of the two effects is
+     tempting to read as "the effect of a fireteam". But the prompt is also a
+     nudge to play another match, so it can raise activity with no repeat
+     group forming, which breaks the exclusion restriction. The prompt's own
+     effect is the number to decide on.
+   - **Size.** Active days over 12 weeks have a standard deviation of about
+     `{python} f"{sd84:.0f}"` days for the typical player. With individual
+     randomisation, 5,000 / 20,000 / 50,000 players per arm detect a
+     difference of `{python} f"{mde[5_000]:.2f}"` / `{python} f"{mde[20_000]:.2f}"` /
+     `{python} f"{mde[50_000]:.2f}"` active days. Cluster randomisation needs
+     more, by the design effect. Agree the smallest effect worth shipping
+     *before* building, so a null result settles the question.
+
+4. **Use a rolling 14-day active-days count as an early-warning signal.**
+   It is the strongest single lapse predictor here, though a weak one
+   (concordance `{python} f"{c_days:.2f}"`). Use it to target win-back
+   experiments, and test those too. It is a predictor, not a proven lever. This
+   sample has no new players, so it says nothing about onboarding.
+
+5. **Split launch cohorts on dashboards.** Players recruited at a launch were
+   active a few points less often than earlier recruits in the same months
+   (§5.1). Mixing them into one retention line blurs a launch's real effect.
+
+## 10. Limitations
+
+```{python}
+#| include: false
+se_w = M.cox(D, ["regular"] + PRE, weights="weight")[0].summary.loc["regular", "se(coef)"]
+mdhr = np.exp(-Z * np.sqrt(1 / (events * D["regular"].mean() * (1 - D["regular"].mean()))))
+mdhr_w = np.exp(-Z * se_w)
+```
+
+- **Active players, not new players.** Everyone in the cohort was already
+  playing. The crawl has no account age, and history reaches only a week
+  before recruitment. The result says nothing about brand-new players' first
+  weeks, where social features may matter most.
+- **The exposure is mostly existing friendships** (§8.6). The study measures
+  having a standing partner, not the effect of creating a new repeat group.
+- **Early activity is both confounder and mediator.** The two estimands
+  bracket the truth; neither is "the" causal effect.
+- **Exposure misclassification is large and tied to engagement** (§8.6). Its
+  direction is unknown.
+- **Unmeasured confounding.** There is no clan, friends-list or account-age
+  data, and a modest hidden confounder could mask a moderate benefit (§8.3).
+- **The sampling weights are coarse and fragile** (§8.1). The typical-player
+  estimates rest on a few dozen players.
+- **The outcome is a first lapse.** `{python} pct(returned)` of lapsed players
+  came back. Coming back is visible only in the weekly curves (§5.2). There is
+  no spend or revenue outcome.
+- **The landmark excludes early leavers.** The `{python} int((~P["landmark"]).sum())`
+  players who lapsed within 14 days are not in the survival models. Only
+  `{python} pct(reg_early)` of them had a regular fireteam, against
+  `{python} pct(D["regular"].mean())` of those who stayed. Whether fireteams
+  affect the very first days is not tested.
+- **Exclusions are not random.** Players whose recruiting character was later
+  deleted were excluded:
+  `{python} checks.loc[checks["check"].str.startswith("No history near"), "result"].iloc[0]`
+  of recruits. Eight more had no listed activity after recruitment, and the
+  two heaviest players hit the paging cap. The review found that about half of
+  the excluded players were active later. The direction of the bias is
+  unknown.
+- **Days are UTC dates.** The 12-hour variant shows this does not drive the
+  result.
+- **Power.** Unweighted, the study could detect a hazard ratio of about
+  `{python} f"{mdhr:.2f}"` with 80% power. For the typical player (weighted),
+  only an effect of about `{python} f"{mdhr_w:.2f}"` or stronger.
+- **One window, in a shrinking game.** All recruits come from
+  September–October 2024, around one episode launch. The cohort's monthly
+  activity fell to `{python} f"{idx['cohort'].iloc[-1]:.0f}"`% of its November
+  2024 level.
+- **The reconciliation is partial.** Steam covers PC only and measures
+  concurrent players. It checks timing and trend, not churn or levels.
+
+## 11. How AI was used
+
+An AI coding assistant (Claude Code) did much of the mechanical work: the
+crawler fixes, the table-building and model code, the first drafts of the
+charts and most of the prose. Because of that, the project was built so
+that its own checks, not trust in the assistant, carry the weight:
+
+- **The validation section is computed, not written.** Every check in §4.2
+  re-runs on render. Several checks caught mistakes the AI had made in this project:
+  - A first rule that kept a player only if their exact recruiting activity
+    appeared in their history dropped valid players: mode-0 activities never
+    appear in activity history. It became "any activity within 24 hours".
+  - `fireteamId` arrives as a 64-bit number in a double. It is now stored as
+    text, after checking that the ids are random rather than sequential, so
+    the precision lost in transit cannot merge two fireteams.
+  - A check that every player's history starts at their recruiting activity
+    flagged a player whose recruiting character had been deleted. That led to
+    the deleted-character exclusion.
+- **The first crawl's bugs were found by auditing its output, not its code.**
+  These were the 2017-dated "random" samples, the 2,590-player raid
+  instance and histories starting days after recruitment. The code read as
+  plausible; the data did not.
+- **Conclusions went through a multi-seat adversarial review.** Three
+  read-only reviewer agents each attacked the first draft from a different
+  angle: statistical methods, data and definitions, and the product decision
+  (argued from the side of a PM who wants the feature). Every claim they relied
+  on was re-run on the data before anything changed. The review overturned the
+  first draft's headline, which said the data ruled out a benefit larger than
+  11%. The appendix lists each finding and what changed.
+- **Judgment calls are written down with their reasons** (§3, §8), so a
+  reader can disagree with a specific one. The assistant proposed the churn and
+  fireteam definitions and the landmark design. The author set the question,
+  chose how large a new API pull was acceptable, and owns the recommendation.
+
+<!-- AUTHOR: add 2-4 bullets here on what you personally checked or changed
+     after reading the AI's work (e.g. a definition you pushed back on, a chart
+     you verified against raw rows). Do not let the assistant write these. -->
+
+
+## 12. Reproducing this report
+
+```text
+python crawl.py --start 2024-09-02 --end 2024-10-28 --per-week 170 --max-players 1000 --early-pgcrs 40 --seed 0 --out data/v2
+QUARTO_PYTHON=.venv/Scripts/python.exe quarto render "D2 Player Retention Analysis Report.qmd"
+```
+
+`crawl.py` needs `BUNGIE_API_KEY` and `HASH_SALT` in a UTF-8 `.env`. The raw
+API responses (`data/raw/`) and derived tables are not committed: they contain
+real gamertags, and the report needs only aggregates. `execute: freeze: auto`
+in `_quarto.yml` means a re-render reuses stored results and never calls the
+API. `retention.py` builds the tables and validation checks; `models.py`
+holds the survival and matching code.
+
+## Appendix: adversarial review {.unnumbered}
+
+The first draft concluded that a regular fireteam does not predict retention
+and that the data ruled out a benefit larger than 11%. Three read-only
+reviewers attacked it:
+
+- **Statistical methods:** Claude Opus.
+- **Data and definitions:** Claude Sonnet.
+- **Product decision:** argued as a PM who wants the feature. This seat
+  started on Claude Fable, which ran out of usage credits, and was re-run on
+  Claude Opus.
+
+Each reviewer's report is in `review/`. Every finding below was re-run on the
+cached data before anything changed. "Verified" means the reviewer's number
+was reproduced.
+
+| # | Finding | Seats | Verified | What changed |
+|---|---|---|---|---|
+| 1 | The adjustment set uses days 0–13 activity, measured with the exposure: a mediator and a collider | Statistics, data | Yes: pre-recruitment adjustment gives 0.96, not 1.06 | Two estimands, total effect and beyond engagement, reported side by side (§7.2) |
+| 2 | In the report's own target population (sampling-weighted) the total effect leans protective | All three | Yes: 0.76 (0.60–0.96), but 1.01 without the top 5% of weights | Typical-player column in every main table. Benefit called a fragile hint (§8.1). Recommendation softened from "do not fund" to "unproven" |
+| 3 | "Rules out more than 11%" came from one random matching order | All three | Yes: 50 orders give 1.01–1.22 | Claim removed. Matching reported as the median of 50 orders. Overlap weights added (§8.2) |
+| 4 | One hazard ratio hides an early association | Statistics | Yes: first 90 days 0.83 (0.67–1.01) | Time-split table (§7.2) |
+| 5 | Trimmed inverse-probability weights hid poor overlap | Statistics | Yes: untrimmed max SMD 0.80 | Replaced by overlap weights, which need no trimming |
+| 6 | The E-value section reassured where masking was the real question | Statistics | Yes: masking E-value about 1.5 | §8.3 rewritten |
+| 7 | Dose-response runs the wrong way (5+ days: harm) | Data | Yes: 1.25 beyond engagement, 1.03 total effect | Reported, and explained as the collider in finding 1 (§8.5) |
+| 8 | "Regular fireteam" mostly measures standing partnerships | Data | Yes: 14% of fireteam ids recur across activities | §8.6, limitations, recommendation |
+| 9 | Exposure misclassification is tied to engagement, so not simply toward 1 | Data | Yes: regular prevalence differs by coverage | §8.6 and limitations. Coverage rows in §8.5 |
+| 10 | The proposed test's instrument fails the exclusion restriction; interference between players; slow metric | Product | Reasoning, accepted | §9 item 3 rewritten: cluster randomisation, intent-to-treat on 12-week active days, no ratio estimate |
+| 11 | The power table used a heavy-player baseline and one optimistic bound | Product, data | Yes | Rebuilt on the typical player's baseline, with three readings (§9) |
+| 12 | Launch-cohort gap partly calendar; "inflates acquisition" unsupported | Product | Yes: same-month gaps of a few points | §5.1 and §9 item 5 rewritten; acquisition claim dropped |
+| 13 | "Watch early active days" overstated; "onboarding" wrong for a veteran sample | Product, statistics | Yes: concordance 0.60 | §9 item 4 rewritten |
+| 14 | The ">12 entries = bot" label was wrong: mostly backfilled 6v6 | Data | Yes: median 13 entries | Check and definition relabelled |
+| 15 | Prose errors: "only variant below 1", "many of them for years", "a random cohort of active players" | Product, data | Yes | Fixed |
+
+**Not changed, and why:**
+
+- **The sampling weights' floor.** Players with no activity in the week
+  before recruitment all get the same weight. Fixing this needs a longer prior
+  history, which means a new API pull. Listed as a limitation.
+- **Bounds for the excluded players.** Their exposure is unknown, so they
+  cannot be coded either way in the survival models. Listed as a limitation.
+
+**What held up under attack:**
+
+- the landmark design;
+- the validation checks and joins;
+- the null in the activity-drawn sample, whatever the lapse gap, exposure
+  definition, penalty or launch period;
+- the Steam timing check.
+
+The product seat also tested outcomes beyond first lapse: active weeks,
+active days and hours in the first year; presence at three later paid
+launches; and return after a lapse. Beyond engagement, it found no
+difference (`review/review-product.md`).
