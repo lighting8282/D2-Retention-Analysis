@@ -21,7 +21,7 @@ import pandas as pd
 LANDMARK_DAYS = 14      # fireteam behaviour is measured in days [0, 14)
 CHURN_GAP_DAYS = 28     # churn = first 28-day stretch with no activity (4 weekly resets)
 MAX_FIRETEAM = 6        # largest D2 fireteam
-MAX_ENTRIES = 12        # largest legitimate activity (6v6); bigger = bot / bugged instance
+MAX_ENTRIES = 12        # 6v6; bigger = backfilled match or bot / bugged instance
 REGULAR_MIN_DAYS = 2    # a "regular" fireteam-mate is seen on >= 2 distinct UTC days
 
 # DestinyActivityModeType groups (primary mode of the activity)
@@ -114,8 +114,9 @@ def build(run="data/v2") -> Tables:
             "info", "excluded; a representativeness risk if private players churn differently")
     incomplete = ((m["status"] == "ok") & ~m["reached_since"].fillna(False)).sum()
     t.check("Coverage", "Histories that did not page back to recruitment", f"{incomplete}",
-            "pass" if incomplete == 0 else "flag",
-            "the first crawl capped paging at 8 pages and cut 2 of 14 early windows short")
+            "pass" if incomplete == 0 else "fixed",
+            "excluded; paging stops at 60 pages (15,000 activities) per character, which only "
+            "the very heaviest players reach")
     ok = m.loc[(m["status"] == "ok") & m["reached_since"].fillna(False),
                ["player_id", "recruit_instance_id", "recruited_at", "recruit_mode"]]
     # History only covers characters that still exist. If nothing in the
@@ -176,9 +177,11 @@ def build(run="data/v2") -> Tables:
             "pass" if found > 0.95 else "flag")
     big_inst = e.loc[e["n_entries"] > MAX_ENTRIES, "instance_id"].nunique()
     big_rows = (e["n_entries"] > MAX_ENTRIES).sum()
-    t.check("Duplicates", f"PGCRs with >{MAX_ENTRIES} entries (bot / bugged instances)",
+    big_med = int(e.loc[e["n_entries"] > MAX_ENTRIES].drop_duplicates("instance_id")["n_entries"].median())         if big_inst else 0
+    t.check("Duplicates", f"PGCRs with >{MAX_ENTRIES} entries (backfilled 6v6, bot or bugged)",
             f"{big_inst} PGCRs, {big_rows:,} rows excluded from co-play", "fixed" if big_inst else "pass",
-            "in the first crawl one raid checkpoint-bot PGCR alone added 2,590 'co-players'")
+            f"median {big_med} entries: mostly 6v6 matches with backfill. In the first crawl one raid "
+            "checkpoint-bot PGCR alone added 2,590 'co-players'")
     e = e[e["n_entries"] <= MAX_ENTRIES]
     de = e.duplicated(["instance_id", "player_id"]).sum()
     t.check("Duplicates", "Player twice in one PGCR (rejoins)", f"{de}", "pass" if de == 0 else "fixed")
@@ -194,13 +197,29 @@ def build(run="data/v2") -> Tables:
     mates = own.merge(e[["instance_id", "fireteam_id", "player_id"]].rename(columns={"player_id": "mate"}),
                       on=["instance_id", "fireteam_id"], how="inner")
     mates = mates[mates["mate"] != mates["player_id"]]
+    # Fan-out check: each own row should gain exactly (its fireteam's size - 1) mate rows.
+    gsize = e.groupby(["instance_id", "fireteam_id"]).size().rename("gsize")
+    expect = int((own.join(gsize, on=["instance_id", "fireteam_id"])["gsize"] - 1).sum())
+    t.check("Joins", "Own PGCR rows x same-fireteam rows (inner)", f"{len(own):,} -> {len(mates):,} mate rows",
+            "pass" if len(mates) == expect else "fail",
+            "equals the sum of (fireteam size - 1), so no fan-out; (instance, player) is unique on both sides")
     ftsize = mates.groupby(["player_id", "instance_id"]).size() + 1
-    over = (ftsize > MAX_FIRETEAM).sum()
-    t.check("Joins", f"Fireteams larger than {MAX_FIRETEAM} after the join", f"{over}",
-            "pass" if over == 0 else "flag", "would mean the fireteam join fanned out")
+    over_idx = ftsize[ftsize > MAX_FIRETEAM].index
     mates["date"] = mates["period"].dt.date
     mate_days = mates.groupby(["player_id", "mate"])["date"].nunique()
     reg = (mate_days >= REGULAR_MIN_DAYS).groupby("player_id").sum()
+    # Stricter variant: same mate seen in activities starting >= 12 h apart, so one
+    # evening session that crosses midnight UTC cannot count as two days.
+    span = mates.groupby(["player_id", "mate"])["period"].agg(lambda s: s.max() - s.min())
+    reg12 = (span >= pd.Timedelta(hours=12)).groupby("player_id").sum()
+    small = mates.set_index(["player_id", "instance_id"]).drop(index=over_idx).reset_index()
+    reg_small = (small.groupby(["player_id", "mate"])["date"].nunique() >= REGULAR_MIN_DAYS) \
+        .groupby("player_id").sum()
+    flips = int(((reg > 0) & ~(reg_small.reindex(reg.index).fillna(0) > 0)).sum())
+    t.check("Joins", f"Sampled PGCRs with more than {MAX_FIRETEAM} under one fireteamId",
+            f"{len(over_idx):,} of {len(ftsize):,} grouped PGCRs", "info",
+            f"raids, private matches and story missions list everyone who joined the instance; "
+            f"dropping them would change {flips} players' regular-fireteam flag")
 
     # ---- one row per player ------------------------------------------------
     early = post[post["day"] < LANDMARK_DAYS]
@@ -217,8 +236,11 @@ def build(run="data/v2") -> Tables:
                                     "recruit_mode", "recruit_n_players"]].join(p, how="inner")
     p = p.loc[p.index.isin(usable)]
     noact = usable.nunique() - len(p)
-    t.check("Coverage", "Usable players with no activity after recruitment", f"{noact}",
-            "pass" if noact == 0 else "flag", "they cannot enter the funnel or the models")
+    t.check("Coverage", "Usable players with no listed activity after recruitment", f"{noact}",
+            "pass" if noact == 0 else "info",
+            "recruited from an unlisted (mode-0) activity and never seen again: day-0 churners. "
+            "Excluded; they could not reach the day-14 landmark, so only the funnel's first stage "
+            "is slightly flattered")
     p["platform"] = p["membership_type"].map(PLATFORMS).fillna("Other")
     pre_n = pre[pre["period"] >= pre["recruited_at"] - pd.Timedelta(days=7)].groupby("player_id").size()
     p["pre_week_acts"] = pre_n.reindex(p.index).fillna(0)
@@ -231,6 +253,11 @@ def build(run="data/v2") -> Tables:
     p["n_mates"] = mates.groupby("player_id")["mate"].nunique().reindex(p.index).fillna(0)
     p["n_regular"] = reg.reindex(p.index).fillna(0)
     p["regular"] = (p["n_regular"] > 0).astype(int)
+    p["regular_12h"] = (reg12.reindex(p.index).fillna(0) > 0).astype(int)
+    p["top_mate_days"] = mate_days.groupby("player_id").max().reindex(p.index).fillna(0)
+    # A fireteamId seen in more than one sampled instance is a standing party, not a matchmade group
+    inst_per_ft = e.groupby("fireteam_id")["instance_id"].nunique()
+    t.standing_party_share = float((inst_per_ft > 1).mean())
     p["pgcr_coverage"] = p["n_pgcr"] / p["n_early"]
 
     # Sampling weight. A random activity, then a random player in it, picks a

@@ -156,7 +156,69 @@ def match(df, covariates, treat="regular", caliper_sd=0.2, seed=0):
     return m, out, bal, info
 
 
+def match_seeds(df, covariates, seeds=range(50), treat="regular"):
+    """Greedy matching depends on the random order of treated players: refit over many seeds."""
+    out = []
+    for s in seeds:
+        m, _, _, info = match(df, covariates, treat=treat, seed=s)
+        c, _ = cox(m, [treat], cluster="pair")
+        r = c.summary.loc[treat]
+        out.append((s, r["exp(coef)"], r["exp(coef) lower 95%"], r["exp(coef) upper 95%"], info["matched_pairs"]))
+    return pd.DataFrame(out, columns=["seed", "hr", "lo", "hi", "pairs"])
+
+
+def overlap_weights(df, covariates, treat="regular"):
+    """Overlap weights (Li, Morgan & Zaslavsky 2018): treated 1 - ps, controls ps.
+
+    They target the players who could plausibly have gone either way, need no trimming,
+    and balance every covariate in the propensity model exactly.
+    """
+    ps, _ = fit_logit(df[covariates].to_numpy(float), df[treat].to_numpy())
+    return np.where(df[treat] == 1, 1 - ps, ps), ps
+
+
+def time_split_hr(df, covariates, cuts=(0, 90, 365), weights=None, treat="regular"):
+    """Hazard ratio for `treat` within each follow-up period (piecewise Cox)."""
+    rows, edges = [], list(cuts) + [np.inf]
+    for lo, hi in zip(edges[:-1], edges[1:]):
+        d = df[df["T"] > lo].copy()
+        d["event"] = ((d["event"] == 1) & (d["T"] <= hi)).astype(int)
+        d["T"] = d["T"].clip(upper=hi) - lo
+        m, _ = cox(d, [treat] + covariates, weights=weights)
+        r = m.summary.loc[treat]
+        rows.append((f"{lo}-{'' if np.isinf(hi) else int(hi)}", len(d), int(d["event"].sum()),
+                     r["exp(coef)"], r["exp(coef) lower 95%"], r["exp(coef) upper 95%"]))
+    return pd.DataFrame(rows, columns=["days", "at_risk", "events", "hr", "lo", "hi"])
+
+
+def ols_effect(y, X, w=None):
+    """Coefficient on the first column of X with HC1 robust 95% CI (weighted least squares)."""
+    X = np.column_stack([np.ones(len(X)), X])
+    w = np.ones(len(y)) if w is None else np.asarray(w, float)
+    sw = np.sqrt(w)
+    Xw, yw = X * sw[:, None], y * sw
+    beta, *_ = np.linalg.lstsq(Xw, yw, rcond=None)
+    resid = yw - Xw @ beta
+    bread = np.linalg.pinv(Xw.T @ Xw)
+    meat = (Xw * resid[:, None]).T @ (Xw * resid[:, None])
+    n, k = X.shape
+    se = np.sqrt(np.diag(bread @ meat @ bread) * n / (n - k))
+    return beta[1], beta[1] - 1.96 * se[1], beta[1] + 1.96 * se[1]
+
+
 # ---- sensitivity to unmeasured confounding --------------------------------------
+
+def hr_to_rr(h):
+    """Common-outcome HR -> approximate RR (VanderWeele 2017)."""
+    return (1 - 0.5 ** np.sqrt(h)) / (1 - 0.5 ** np.sqrt(1 / h))
+
+
+def e_value_shift(hr_obs, hr_target):
+    """E-value for a confounder that would move an observed HR to a target HR (e.g. masking)."""
+    b = hr_to_rr(hr_obs) / hr_to_rr(hr_target)
+    b = 1 / b if b < 1 else b
+    return b + np.sqrt(b * (b - 1))
+
 
 def e_value_hr(hr, lo=None, hi=None):
     """E-value for a hazard ratio with a common outcome (VanderWeele & Ding 2017).

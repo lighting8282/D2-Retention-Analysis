@@ -17,6 +17,8 @@ separate the effect of fireteams from the kind of player who forms them.
 | `models.py` | Kaplan–Meier, Cox, propensity matching, balance, E-value |
 | `reference/steamcharts_monthly.csv` | Published Steam player counts used to reconcile the cohort's trend |
 | `_quarto.yml` | Render settings (`freeze: auto`, so re-renders never call the API) |
+| `_freeze/` | Stored cell results, so the report re-renders without the (gitignored) raw data |
+| `review/` | The multi-seat adversarial review of the conclusions: brief, each reviewer's report, decisions |
 
 ## Reproduce
 
