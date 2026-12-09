@@ -17,7 +17,7 @@ separate the effect of fireteams from the kind of player who forms them.
 - **Data.** 1,000 players, each drawn from a random activity in
   September–October 2024 and followed for more than two years; the 829 still
   playing at day 14 enter the survival models.
-- **Answer: unproven.** After adjusting for what was fixed before recruitment,
+- **Answer: no clear benefit, so don't fund it yet.** After adjusting for what was fixed before recruitment,
   the lapse hazard ratio is 0.96 (95% CI 0.83–1.12): about 4% lower lapse risk,
   with a range that includes no effect at all. Holding early activity equal it
   is 1.06 (0.91–1.24). A possible benefit for lighter players is a hint, not a
