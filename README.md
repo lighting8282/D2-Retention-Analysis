@@ -5,7 +5,8 @@ Bungie.net API: cohort retention, a churn definition, a social-engagement
 funnel, Kaplan–Meier and Cox survival models, and propensity matching to
 separate the effect of fireteams from the kind of player who forms them.
 
-**Read the report:** `D2 Player Retention Analysis Report.html` (self-contained).
+**Read the report:** https://lighting8282.github.io/D2-Retention-Analysis/
+(the same file as `D2 Player Retention Analysis Report.html` here, self-contained).
 
 ## What is in here
 
@@ -18,6 +19,7 @@ separate the effect of fireteams from the kind of player who forms them.
 | `reference/steamcharts_monthly.csv` | Published Steam player counts used to reconcile the cohort's trend |
 | `_quarto.yml` | Render settings (`freeze: auto`, so re-renders never call the API) |
 | `_freeze/` | Stored cell results, so the report re-renders without the (gitignored) raw data |
+| `index.html`, `.nojekyll` | GitHub Pages entry point: sends the site's root to the report |
 | `review/` | The multi-seat adversarial review of the conclusions: brief, each reviewer's report, decisions |
 
 ## Reproduce
