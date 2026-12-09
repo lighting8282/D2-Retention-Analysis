@@ -157,8 +157,9 @@ events = int(D["event"].sum())
 their first two weeks lapse less? And should the game invest in features that
 create those repeat fireteams?
 
-**Answer: unproven.** The data give no case for funding such features as a
-retention lever, and they cannot rule out a benefit for lighter players.
+**Answer: don't fund them as a retention lever yet.** The data show no clear
+benefit from a regular fireteam. They cannot rule out one for lighter players,
+and a cheap test would settle that.
 `{python} f"{n_rec:,}"` players were each drawn from a random activity in
 September–October 2024 and followed for more than two years. Drawing through
 activities over-represents heavy players. Sampling weights (§2) recover the
